@@ -5,12 +5,14 @@ Written for humans AND for AI assistants. If you're an AI helping someone debug 
 ## Quick fixes
 
 - **`ModuleNotFoundError: No module named 'claude_agent_sdk'` (or any missing module) at launch**: backtalk's Python packages never finished installing, or the environment drifted. From the backtalk folder run `uv sync`, which installs everything from the shipped package list, then launch again. (Launchers updated after this was found in the field run the repair automatically; if yours predates that, update backtalk.) If `uv sync` itself errors, run `uv venv .venv` then `uv pip install -e .` instead.
-- **The greeting speaks, then it goes idle and ignores the key (open mic too)**: the step right after the greeting is connecting to Claude Code, the brain, and that connection failed or hung. It is the one startup step that needs a signed-in Claude Code, internet, and available plan usage. The voice line now says this failure out loud and the window stays open with the error; the ladder to fix it: run `claude` in a terminal and confirm a session opens signed in, check your internet, check your plan has usage left. The log agrees: `logs/backtalk.log` ending at "connecting the brain..." with no "brain warm" after it is exactly this failure. Your browser choice has nothing to do with it; the visualizer only displays.
+- **The greeting speaks, then it goes idle and ignores the key (open mic too)**: the next step is connecting to the configured brain provider, and that connection failed or hung. For `"provider": "claude"`, run `claude` in a terminal and confirm a signed-in session opens. For `"provider": "codex"`, run `codex login`, choose ChatGPT sign-in, then confirm `codex app-server` starts. Check your internet and plan usage. The log ending at "connecting the brain..." without a successful provider connection is exactly this failure. Your browser choice has nothing to do with it; the visualizer only displays.
+- **`codex` is not found, or Backtalk says Codex is not signed in**: install the current [Codex CLI](https://developers.openai.com/codex/cli), make sure `codex --version` works in the same terminal, and run `codex login`. This provider's tested protocol baseline is Codex CLI 0.149.1 or newer. A ChatGPT login is enough; do not put an OpenAI API key in `backtalk.json`. If the executable lives somewhere unusual, set `codex_command` to its full path.
+- **Codex says the configured model is unavailable**: set `codex_model` and `codex_deep_model` in `backtalk.json` to model IDs available to that Codex account. The Claude `model` fields and Codex model fields are intentionally separate.
 - **Nothing happens when I hold the key (macOS)**: the terminal app needs **Input Monitoring** permission: System Settings → Privacy & Security → Input Monitoring → add your terminal (Terminal, iTerm, etc.), then restart the terminal. The mic prompt is separate and appears on first recording.
 - **Mic permission never appeared / recording is silent**: launch from a normal terminal window, not a background service or launcher daemon: the process inherits the *terminal's* microphone permission. Check the input device: `python -m sounddevice` lists them.
-- **It hears me but answers slowly**: check `model` in `backtalk.json`. Full-size deep-work models make every reply noticeably slower; the fast tier is the point of a voice loop. Also confirm the model id is the FULL id, never a bare alias; aliases can silently resolve to an older model through the SDK's bundled CLI.
+- **It hears me but answers slowly**: check `model` for Claude or `codex_model` for Codex in `backtalk.json`. Full-size deep-work models make every reply noticeably slower; the fast tier is the point of a voice loop. Use a model ID supported by the configured provider and account.
 - **First reply after launch is slow**: that's the one-time prompt-cache toll, mostly hidden behind the greeting. Warm turns are the real speed.
-- **It starts cold and forgets the last conversation after a restart**: that is the default (a fresh session every launch is predictable). Want it to pick up where it left off? Tell your agent to set `"resume_last_session": true` in backtalk.json. From then on every launch reattaches to the previous conversation, and a stale saved session falls back to fresh with a log line instead of breaking the launch. The saved conversation lives on your machine as a Claude Code transcript (kept for 30 days from last use by default), and a long conversation never dies from length: it compacts itself automatically, older turns becoming a summary while recent ones stay verbatim. Start over any time by saying "clear the session."
+- **It starts cold and forgets the last conversation after a restart**: that is the default (a fresh session every launch is predictable). Want it to pick up where it left off? Tell your agent to set `"resume_last_session": true` in backtalk.json. From then on every launch asks the configured provider to reattach to its previous thread, and a stale saved id falls back to fresh with a log line instead of breaking launch. Resume IDs are private, provider-tagged state outside the checkout, so switching providers cannot send one provider the other's opaque ID. Start over any time by saying "clear the session."
 - **The voice talks too fast or too slow**: the built-in voice has a pace dial, `"speed"` in backtalk.json. 1.0 is native, 1.15 is brisker, 0.9 is slower. ElevenLabs pace lives in the `master` chain's atempo value instead.
 - **Updating, or an update that complains about local changes**: run `./update.sh` (`update.bat` on Windows) in this folder, or double-click the `Update` icon if setup left one. It shows what changed before applying it and can never touch your `backtalk.json`. If an older updater said "couldn't fast-forward" or mentioned local changes, run `./update.sh` once and it clears: it moves your config out of git's sight and everything flows after.
 - **The voice sounds robotic**: you're hearing Kokoro's base register, or the wrong voice for the language. Try `bm_george`, `bm_daniel`, `am_michael`, `af_heart`. Remember the first letter must match the language pipeline (`b…` British, `a…` American).
@@ -51,16 +53,15 @@ Hands-free listening (the setup question, `"mic_mode": "open"`, the spoken "go h
 ```
 hold key -> ears.record_held (sounddevice, 16kHz int16)
          -> ears.transcribe (faster-whisper, in-process, local)
-         -> brain.ask_stream (warm Claude Agent SDK session,
+         -> brain.ask_stream (Claude Agent SDK or Codex app-server,
                               cwd = agent_dir, streams sentences)
          -> mouth.say_chunk (kokoro in-process -> one long-lived
                              OutputStream; ElevenLabs optional)
 signals.py mirrors state to .voice_* files (+ optional barehands state/)
 permission_mode "ask": gated tools pause the turn and route to a spoken
-                       yes/no (main.make_permission_gate). The LIVE
-                       auto-approve switch is a gate flag; a session
-                       BOOTED in bypassPermissions is real SDK bypass
-                       and never consults the gate. The mic mode
+                       yes/no (main.make_permission_gate). Codex maps
+                       auto-approve to `never` approvals inside a
+                       workspace-write sandbox, never full access. The mic mode
                        (_MIC, ptt/open) is a separate axis: one loop,
                        the open mic joins the wait-set in "open" mode,
                        and the talk key works in both
@@ -70,8 +71,8 @@ Three land mines with warning signs on them; do not "simplify" these away:
 
 1. **The key-repeat filter in `ptt.py`.** The OS fires on_press continuously while a key is held; without the held-state flag, every repeat cancels the reply before it can speak.
 2. **The one long-lived output stream in `mouth.py`.** A fresh stream per sentence causes onset blips or dead air on USB interfaces, Bluetooth, and streaming mixers. Interrupts pad silence into the stream; they never close it.
-3. **`brain.reset_turn` in `brain.py`.** The SDK has one shared message stream with no query/response pairing; an interrupted turn leaves its leftovers buffered, and without the drain every later answer is off by one question.
-4. **The pending-permission routing in `main.py`.** While a spoken permission ask is waiting, the next utterance is the ANSWER: it must never be treated as an interrupt or a new turn, or the paused turn gets cancelled out from under the SDK. The same goes for the live auto-approve switch: the CLI refuses a live flip INTO bypassPermissions (it needs the danger flag at launch), which is why auto-approve is a gate flag instead of an SDK mode change.
+3. **Provider-specific `reset_turn`.** Claude's SDK has one shared message stream, so an interrupted turn must drain leftovers. Codex has explicit thread and turn IDs, so it must wait for the matching terminal turn before starting another. Do not merge those recovery models.
+4. **The pending-permission routing in `main.py`.** While a spoken permission ask is waiting, the next push-to-talk or typed utterance is the ANSWER: it must never be treated as an interrupt or a new turn. Hands-free room audio cannot approve an action or confirm auto-approve.
 5. **The mic generation counter (`_MIC["gen"]`).** A live switch between push-to-talk and hands-free listening bumps it; the open mic's abort callable watches it, and any capture born under an old generation is discarded. Without it, a switch back to push-to-talk leaves an open mic capturing one final utterance that then fires as a ghost turn.
 
 ## Verify a working install

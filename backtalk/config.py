@@ -1,4 +1,4 @@
-# backtalk: talk to your Claude Code agent out loud.
+# backtalk: talk to your coding agent out loud.
 # Copyright (C) 2026 Jared Rhodenizer
 #
 # This program is free software: you can redistribute it and/or modify
@@ -18,10 +18,10 @@
 """Configuration — backtalk.json in the repo root, merged over defaults.
 
 backtalk deliberately owns NO personality. Your agent's identity lives in
-the CLAUDE.md of whatever folder `agent_dir` points at — backtalk just
-gives that agent a mouth and ears. The only voice-related instruction it
-adds is the spoken-delivery discipline below, which is about the MEDIUM
-(writing for the ear), never the character.
+the provider's instruction file in `agent_dir` (CLAUDE.md for Claude Code,
+AGENTS.md for Codex) — backtalk just gives that agent a mouth and ears. The
+only voice-related instruction it adds is the spoken-delivery discipline
+below, which is about the MEDIUM (writing for the ear), never the character.
 """
 import json
 import os
@@ -35,7 +35,12 @@ REPO = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("BACKTALK_CONFIG") or (REPO / "backtalk.json"))
 
 DEFAULTS = {
-    # The folder whose CLAUDE.md defines WHO your agent is. The voice
+    # Brain backend. "claude" preserves the original behavior. "codex"
+    # talks to a locally installed, signed-in Codex CLI through app-server;
+    # it uses your existing ChatGPT/Codex login and needs no OpenAI API key.
+    "provider": "claude",
+    # The folder whose provider instruction file defines WHO your agent is
+    # (CLAUDE.md for Claude, AGENTS.md for Codex). The voice
     # session runs there, so it's the same assistant as your terminal
     # sessions — same name, same personality, same memory.
     "agent_dir": "~",
@@ -54,6 +59,32 @@ DEFAULTS = {
     # lasts one session and is always spoken; this default never moves
     # by itself.
     "deep_model": "claude-opus-5",
+    # Codex profiles. Terra is the low-latency voice default; Sol is the
+    # explicit deep-work switch. These are separate so old Claude configs
+    # never send a Claude model id to Codex.
+    "codex_model": "gpt-5.6-terra",
+    "codex_deep_model": "gpt-5.6-sol",
+    # Executable (or argv list) used to launch the local app-server.
+    "codex_command": "codex",
+    # Maximum time to wait for a matching terminal turn after interrupting.
+    # If confirmation never arrives, Backtalk blocks the next turn rather
+    # than risking two overlapping/desynchronized requests.
+    "codex_interrupt_timeout": 15,
+    # Command network access stays off even in auto-approve mode unless the
+    # person explicitly opts in. This never affects the app-server's own
+    # authenticated connection to OpenAI.
+    "codex_network_access": False,
+    # Refuse to make the entire home directory a Codex workspace unless the
+    # person deliberately overrides this. Prefer a dedicated agent folder.
+    "codex_allow_home_workspace": False,
+    # The Codex child gets a minimal operational environment, not ambient
+    # shell/cloud/package/database credentials. Name deliberate exceptions
+    # here; values still come from the environment, never JSON.
+    "codex_env_allowlist": [],
+    # If an existing agent has CLAUDE.md but no AGENTS.md, the Codex adapter
+    # bridges it in memory without writing into agent_dir. Refuse an
+    # unexpectedly huge file rather than silently truncating identity rules.
+    "codex_legacy_instructions_max_chars": 100000,
     # Tool permissions for the voice session. "ask" is the default ON
     # PURPOSE (safety is opt-out, never opt-in): when the agent wants a
     # gated tool (write a file, run a real command), it ASKS OUT LOUD
@@ -83,8 +114,9 @@ DEFAULTS = {
     # screen-share away from an audience. A context filter, not a sandbox:
     # it decides what the session is TOLD about, not what it can reach.
     "visible_skills": None,
-    # Extra folders the agent may access beyond agent_dir (e.g. your
-    # notes vault). Absolute paths or ~ paths.
+    # Extra working folders beyond agent_dir (e.g. a notes vault). For Codex
+    # these extend workspace-write roots; they do not bound same-user reads.
+    # Absolute paths or ~ paths.
     "extra_dirs": [],
     # Hold-to-talk key. Named keys ("home", "f13", "right_alt", ...)
     # or a single character.
@@ -109,14 +141,14 @@ DEFAULTS = {
     "speed": 1.0,
     # Resume the previous conversation on launch. OFF by default: a
     # fresh session every launch is the predictable behavior. Set true
-    # and backtalk saves the session id after every completed turn
-    # (signals_dir/.backtalk_session) and reattaches to it at the next
-    # launch, so killing the window stops costing you the conversation.
+    # and backtalk saves a private, provider-tagged session id outside
+    # the checkout after every completed turn, then reattaches at the
+    # next launch so killing the window stops costing the conversation.
     # A resume that fails falls back to a fresh session and says so in
     # the log. (Grew out of the same community proposal, issue #1.)
     "resume_last_session": False,
     # Reasoning effort for the voice session: "" inherits the model's
-    # default; "low" / "medium" / "high" / "max" applies at launch.
+    # default; named levels such as "low" / "medium" / "high" apply.
     # Saying "set effort to X" in a voice session saves itself here.
     "effort": "",
     # The voice (Kokoro, local, free). bm_lewis is the proven default —
@@ -181,18 +213,18 @@ DEFAULTS = {
     "signoff": "Voice line closing. I'll be here when you need me.",
     # Appended to the spoken-delivery discipline below. The discipline covers
     # the MEDIUM (write for the ear, no markdown, keep it short); your agent's
-    # CLAUDE.md covers the character. Use this for a note that belongs to
+    # CLAUDE.md or AGENTS.md covers the character. Use this for a note that belongs to
     # neither, e.g. a rule that only applies when it is speaking.
     "discipline_append": "",
 }
 
 # The spoken-delivery discipline — the MEDIUM half of what used to be a
 # persona. The CHARACTER half deliberately is not here: it's whatever
-# lives in the agent_dir's CLAUDE.md. One identity, one place.
+# lives in the agent_dir's provider instruction file. One identity, one place.
 DISCIPLINE = (
     "VOICE SESSION (your reply is spoken aloud through a TTS engine, "
     "not displayed): you are SPEAKING, in your own voice and "
-    "personality — your CLAUDE.md is who you are. The TTS engine "
+    "personality — your project agent instructions are who you are. The TTS engine "
     "PERFORMS your punctuation, so write like a performance, never "
     "like a memo: contractions always, punchy conversational "
     "sentences, and if a line could open a quarterly report, rewrite "
