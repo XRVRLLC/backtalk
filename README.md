@@ -1,17 +1,24 @@
 # backtalk
 
-> **Never used Claude Code?** Start at [jaredrhod.com](https://jaredrhod.com): pick your situation and it routes you to the right path.
+> **Never used a coding agent?** Start at [jaredrhod.com](https://jaredrhod.com): pick your situation and it routes you to the right path.
 
-**Runs on:** Claude Code only; the voice is built on Claude's agent SDK. The $20 Pro plan is enough.
+**Brain providers:** Claude Code (the original and default) or the experimental
+OpenAI Codex provider in this fork. Codex uses the local `codex app-server`
+and your existing ChatGPT sign-in; it does not need an OpenAI API key.
 
-Talk to your Claude Code agent out loud. Hold a key, say the thing, and it answers through your speakers in a real voice about a second later, with all its tools, your project context, and its own personality. Your AI finally has something to say back.
+Talk to your coding agent out loud. Hold a key, say the thing, and it answers through your speakers in a real voice, with its tools, your project context, and its own personality. Your AI finally has something to say back.
 
-The hearing and the voice run local: free, offline models on your machine, no voice API keys, no per-word costs. The brain is the Claude Code you already have. On a Claude subscription, talking works like any other session and uses your plan's usage, with nothing extra to buy. This is the same voice loop I run every day, the one you see answering in about a second on my videos, shipped as working code so your agent's job is pointing it at your setup, not building it from scratch.
+The hearing and the built-in voice run locally: free, offline models on your
+machine, no voice API keys, no per-word voice costs. The brain is the coding
+agent you already use. Claude sessions use your Claude plan; Codex sessions
+use the account authenticated by `codex login`. This is the same voice loop I
+run every day, shipped as working code so your agent's job is pointing it at
+your setup, not building it from scratch.
 
 ## What it does
 
-- **Hold a key, talk, release.** Your words are transcribed locally and handed to a live Claude Code session. The reply is spoken sentence by sentence as it's generated, with first audio in about 1 to 2 seconds on warm turns. Prefer no button at all? **Hands-free listening** is one spoken sentence away ("go hands free"), and the key keeps working there as your interrupt.
-- **It's YOUR agent talking.** The session runs in the folder whose CLAUDE.md defines your assistant: same name, same personality, same memory as your terminal sessions. backtalk has no personality of its own; it's a mouth and ears for whoever you already have. (No agent yet? The [ai-memory-vault](https://github.com/jaredrhod/ai-memory-vault) build ships with mine, Jarvis, ready to use.)
+- **Hold a key, talk, release.** Your words are transcribed locally and handed to a live Claude Code or Codex session. The reply is spoken sentence by sentence as it's generated. Prefer no button at all? **Hands-free listening** is one spoken sentence away ("go hands free"), and the key keeps working there as your interrupt.
+- **It's YOUR agent talking.** The session runs in your agent folder and follows `CLAUDE.md` with Claude or `AGENTS.md` with Codex: same name, personality, and project context as your terminal sessions. If a migrated agent has only `CLAUDE.md`, the Codex provider passes it in memory without changing the folder. backtalk has no personality of its own; it's a mouth and ears for whoever you already have. (No agent yet? The [ai-memory-vault](https://github.com/jaredrhod/ai-memory-vault) build ships with mine, Jarvis, ready to use.)
 - **Interrupt it.** Press the key while it's talking and it shuts up and listens. No headphones needed, because the mic only opens while you hold the key, so it never hears the speakers.
 - **Type instead whenever you want.** Typing in the terminal is the same conversation, and the reply is still spoken.
 - **It asks before it acts, in plain words.** When your agent wants to do something real, it asks out loud the way a person would ("I want to change a note in your vault called Recipes") and waits. An exact spoken yes approves; "details" reads you the exact command; anything else denies, with your words passed back as the reason, so "no, put that in drafts instead" actually steers it. Most read-only work passes without interrupting. Prefer auto-approve? Say "stop asking for permission" (or "turn off the permission prompts") and confirm; it changes its own config, and the first ask of every session reminds you the phrase exists.
@@ -28,13 +35,13 @@ cd backtalk
 ./install.sh
 ```
 
-The installer sets up a Python environment, the two local AI models (speech-to-text and the voice), and the one system library they need. First run downloads the models (about 1 GB total); everything after is instant. Prerequisites: [Claude Code](https://claude.com/claude-code) with a Claude subscription, and `uv` (the installer offers to install it).
+The installer sets up a Python environment, the two local AI models (speech-to-text and the voice), and the one system library they need. First run downloads the models (about 1 GB total); everything after is instant. Prerequisites: `uv` (the installer offers to install it) plus either [Claude Code](https://claude.com/claude-code) or the [OpenAI Codex CLI](https://developers.openai.com/codex/cli).
 
-**The easy way to configure it:** open this folder in Claude Code and say *"read backtalk.md and set me up."* The wizard picks your agent folder, your key, and your voice with you, then test-fires the whole loop.
+**The easy way to configure it:** open this folder in Claude Code or Codex and say *"read backtalk.md and set me up."* The wizard picks your provider, agent folder, key, and voice with you, then test-fires the whole loop.
 
 **Already in a Claude Code session with your agent?** One sentence does the whole install: *"clone https://github.com/jaredrhod/backtalk.git, then read backtalk/backtalk.md and set me up."* Your agent runs the installer and the wizard for you.
 
-**The manual way:** copy `backtalk.json.example` to `backtalk.json` (your copy is untracked, so updates never touch it), then edit it. Point `agent_dir` at the folder whose CLAUDE.md is your agent, set `name` to your agent's name, pick a `ptt_key`. Then:
+**The manual way:** copy `backtalk.json.example` to `backtalk.json` (your copy is untracked, so updates never touch it), then edit it. Point `agent_dir` at a dedicated agent folder, set `name`, pick a `ptt_key`, and leave `provider` as `"claude"` or change it to `"codex"`. For Codex, install an up-to-date CLI and run `codex login` first; see [CODEX_PROVIDER.md](CODEX_PROVIDER.md) for the exact setup and safety model. Then:
 
 ```
 ./run.sh
@@ -44,7 +51,7 @@ Hold the key. Talk. Let go.
 
 ## Windows
 
-Windows is the newest lane, and the setup runs through the wizard instead of the shell scripts (`install.sh` and `run.sh` are Mac and Linux). Open this folder in Claude Code and say *"read backtalk.md and set me up"*: the wizard installs uv, espeak-ng, the environment, and the models natively, then launches with `uv run python -m backtalk.main`. The ElevenLabs key lives in the `ELEVENLABS_API_KEY` environment variable on Windows for now (Credential Manager support is planned). Hit something rough? The Windows notes in `TROUBLESHOOTING.md` carry the known quirks, and issues are welcome.
+Windows is the newest lane, and the setup runs through the wizard instead of the shell scripts (`install.sh` and `run.sh` are Mac and Linux). Open this folder in Claude Code or Codex and say *"read backtalk.md and set me up"*: the wizard installs uv, espeak-ng, the environment, and the models natively, then launches with `uv run python -m backtalk.main`. The ElevenLabs key lives in the `ELEVENLABS_API_KEY` environment variable on Windows for now (Credential Manager support is planned). Hit something rough? The Windows notes in `TROUBLESHOOTING.md` carry the known quirks, and issues are welcome.
 
 ## The voice
 
@@ -65,15 +72,15 @@ Mind ([ai-memory-vault](https://github.com/jaredrhod/ai-memory-vault)), mouth (t
 
 ## The fine print that matters
 
-- **Usage:** every spoken turn is a real Claude Code turn, so a long voice session uses your plan the same way a long typing session does. The config pins the fast model tier on purpose; it's most of the speed, and it's the lighter draw.
-- **Permissions: ask first, auto-approve by choice.** The default is `"ask"`: gated actions get a spoken permission check, answered by voice or by typing, and silence for about 75 seconds means no. `"bypassPermissions"` is auto-approve: the agent acts without asking, exactly like a terminal session with approvals off. Never hand-edit the file to switch; tell your agent to change it (takes effect the next time the voice line starts), or say "stop asking for permission" / "start asking again" in a voice session for a flip that happens immediately and saves itself.
+- **Usage:** every spoken turn is a real provider turn, so a long voice session uses the signed-in Claude or ChatGPT/Codex plan the same way a long typed session does. The config pins a fast model tier on purpose; it's most of the speed, and it's the lighter draw.
+- **Permissions: ask first, auto-approve by choice.** The default is `"ask"`: gated actions get a spoken permission check, answered by push-to-talk or by typing, and silence for about 75 seconds means no. `"bypassPermissions"` is auto-approve. With Codex, writes stay inside the configured workspace roots and command network access remains off unless explicitly enabled; it never selects danger-full-access. Codex's local sandbox does not confine reads—like the normal CLI, it can read files available to your OS user—so use a separate OS account or outer container if you need a confidentiality boundary. Say "stop asking for permission" / "start asking again" for a live switch that saves itself.
 - **Two microphone modes, and the words mean what you think.** Push to talk (the default): the mic is closed except while you hold the key, so nothing records in the background, ever. **Hands-free listening**: always listening with voice detection; the setup asks which you want, "go hands free" / "push to talk mode" switches live and saves itself, and the talk key still works in hands-free as your interrupt. Tradeoffs in `TROUBLESHOOTING.md`. (Hands-free is about the MICROPHONE. Approvals are a separate setting called auto-approve; the two never share a name.)
 - **The talk key needs a global key listener.** For the key to work when the voice line isn't your focused window, the process has to watch keyboard events system-wide. `backtalk/ptt.py` compares each event against the one key you configured and discards the rest. It stores nothing and writes nothing anywhere. Ninety-one lines, so you can read all of it in a minute. macOS asks for Input Monitoring permission before it will run, which is the OS telling you what the program can see.
 - Something misbehaving? `TROUBLESHOOTING.md` covers the classics, and `logs/backtalk.log` has the receipts.
 
 ## Credits
 
-Speech recognition by [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT) running [OpenAI Whisper](https://github.com/openai/whisper) models (MIT). Voice by [Kokoro](https://github.com/hexgrad/kokoro) (Apache 2.0) with [espeak-ng](https://github.com/espeak-ng/espeak-ng) (GPL-3.0, used as a system tool) for phonemization. Built on the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview).
+Speech recognition by [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT) running [OpenAI Whisper](https://github.com/openai/whisper) models (MIT). Voice by [Kokoro](https://github.com/hexgrad/kokoro) (Apache 2.0) with [espeak-ng](https://github.com/espeak-ng/espeak-ng) (GPL-3.0, used as a system tool) for phonemization. Brain integrations use the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview) or the [OpenAI Codex app server](https://developers.openai.com/codex/app-server).
 
 ## Updating
 

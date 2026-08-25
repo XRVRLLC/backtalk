@@ -1,4 +1,4 @@
-# backtalk: talk to your Claude Code agent out loud.
+# backtalk: talk to your coding agent out loud.
 # Copyright (C) 2026 Jared Rhodenizer
 #
 # This program is free software: you can redistribute it and/or modify
@@ -15,12 +15,12 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""backtalk — talk to your Claude Code agent out loud.
+"""backtalk — talk to your coding agent out loud.
 
 Flow: hold the key and speak -> local transcription -> your agent's warm
-Claude session streams the reply -> sentences go to the mouth the moment
-they complete (~1-2s to first audio on warm turns). The greeting plays
-over a hidden warmup query so the first real turn is already hot.
+provider session streams the reply -> sentences go to the mouth the moment
+they complete. Claude can hide its prompt-cache warmup behind the greeting;
+Codex starts without a synthetic turn so its thread stays clean.
 
 Typing in this terminal is a first-class turn too: same conversation,
 spoken reply, and typing while it talks interrupts it.
@@ -53,7 +53,9 @@ Flags:
 Say "goodbye <name>" / "end voice mode" to hang up. Ctrl-C works.
 """
 import asyncio
+import contextlib
 import json
+import os
 import queue
 import re
 import sys
@@ -61,19 +63,23 @@ import threading
 import time
 
 from backtalk import signals
-from backtalk.brain import WarmBrain
 from backtalk.config import CFG
 from backtalk.ears import Ears, record_held, warm as warm_ears
 from backtalk.mouth import Mouth
 from backtalk.ptt import PTTListener
-from backtalk.vlog import log
+from backtalk.providers import (canonical_provider, create_brain,
+                                read_session_id)
+from backtalk.providers.base import (PermissionDecision, PermissionRequest,
+                                     path_within_roots,
+                                     trusted_approval_source)
+from backtalk.vlog import log, redact
 
 NAME = CFG["name"]
 QUIT_PHRASES = CFG["quit_phrases"]
 
 # ---- THE SPOKEN PERMISSION GATE (permission_mode "ask", the default).
-# When the agent wants a gated tool, the SDK routes the decision here:
-# the ask is spoken, the turn pauses (the SDK waits indefinitely; the
+# When the agent wants a gated tool, the provider routes the decision here:
+# the ask is spoken, the turn pauses (the provider waits; the
 # timeout below is ours), and the NEXT utterance or typed line is the
 # answer. "yes" approves; anything else denies, with the user's own
 # words passed back as the reason. Silence means no.
@@ -82,16 +88,12 @@ _PERM = {"fut": None, "asked_at": 0.0,   # pending ask + when it was posed
          "hinted": False}                # escape-hatch hint said yet?
 _CONFIRM = {"verb": None, "at": 0.0}     # pending "say confirm" + when
 _INTERRUPT_ANSWER = "\x00interrupt"      # sentinel: turn is being killed
-# Live AUTO-APPROVE is OUR flag, not an SDK mode flip: the CLI refuses
-# a live switch INTO bypassPermissions unless it was launched with the
-# danger flag, so instead the gate below auto-approves silently while
-# this is on. Same behavior, no reconnect, conversation intact. A
-# session that BOOTS in bypassPermissions never consults the gate at
-# all; saying "start asking again" flips the SDK side live (that
-# direction is allowed) and turns this off. ONLY the explicit
-# bypassPermissions value arms this: any other mode (acceptEdits, plan)
-# passes through to the SDK and keeps the spoken gate for whatever the
-# SDK routes here. (Auto-approve is about PERMISSIONS; hands-free
+# Live AUTO-APPROVE is the voice console's provider-neutral state. Claude's
+# adapter preserves its original SDK behavior; Codex changes its policy to
+# `never` while retaining a workspace-write sandbox. A Codex approval request
+# that still arrives in that mode is treated as an escalation and declined by
+# the adapter, never approved here. ONLY the explicit bypassPermissions value
+# arms this. (Auto-approve is about PERMISSIONS; hands-free
 # LISTENING is about the microphone: see _MIC below. Two different
 # axes, deliberately never sharing a name.)
 _AUTOAPPROVE = {"on": False}
@@ -110,7 +112,8 @@ _MIC = {"mode": "ptt", "gen": 0, "btn": False}
 _YES = {"yes", "yeah", "yep", "yup", "sure", "approve", "approved",
         "go ahead", "do it", "yes please", "yes sir", "yes boss",
         "yes go ahead", "go for it", "green light", "okay", "ok", "y"}
-_CHAIN_MARKS = ("&&", "||", ";", "|", "$(", "`", "\n")
+_CHAIN_MARKS = ("&&", "||", ";", "|", "&", "$(", "`", "\n", "\r",
+                ">", "<")
 
 
 def _norm_speech(text):
@@ -128,41 +131,62 @@ def _deny_pending(reason=_INTERRUPT_ANSWER):
     turn and hijack a later utterance (or stall the pipe drain)."""
     f = _PERM["fut"]
     if f is not None and not f.done():
-        f.set_result(reason)
+        f.set_result((reason, "system"))
 
 
-def _human_what(tool, tool_input, ctx):
+def _safe_filename(path: str) -> str:
+    return path.replace("\\", "/").rsplit("/", 1)[-1] or "a file"
+
+
+def _inside(path: str, roots) -> bool:
+    """Resolved containment; symlinks cannot disguise an outside target."""
+    return path_within_roots(path, roots)
+
+
+def _human_what(req: PermissionRequest):
     """The SHORT spoken form, built for a person who has never seen a
     terminal: plain words, no paths, no syntax. Built by code, never by
     the model, so it cannot understate; and every ask offers "details",
     which reads the full literal form below. (Field case: the gate read
     whole file paths and command syntax at a brand-new user.)"""
-    d = tool_input or {}
-    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-        path = str(d.get("file_path") or d.get("notebook_path")
-                   or "a file").replace("\\", "/")
-        name = path.rsplit("/", 1)[-1]
-        import os as _os
-        homes = [CFG.get("agent_dir", "")] + list(CFG.get("extra_dirs")
-                                                  or [])
-        in_vault = any(h and path.startswith(str(h).rstrip("/") + "/")
-                       for h in (CFG.get("extra_dirs") or []))
-        verb = "edit" if "Edit" in tool else "create or change"
+    if req.kind == "file_change":
+        paths = req.paths or ((req.path,) if req.path else ())
+        roots = [CFG.get("agent_dir"), *(CFG.get("extra_dirs") or [])]
+        outside = sum(not _inside(path, roots) for path in paths)
+        if len(paths) > 1:
+            scope = (f", including {outside} outside your configured workspace"
+                     if outside else " in your configured workspace")
+            return f"{req.operation or 'change'} {len(paths)} files{scope}"
+        path = paths[0] if paths else req.path
+        name = _safe_filename(path)
+        in_vault = _inside(path, CFG.get("extra_dirs") or [])
+        verb = req.operation or "create or change"
+        if outside:
+            return (f"{verb} a file outside your configured workspace "
+                    f"called {name}")
         if in_vault and name.endswith(".md"):
             return f"{verb} a note in your vault called {name[:-3]}"
         return f"{verb} a file called {name}"
-    if tool == "Bash":
-        cmd = " ".join(str(d.get("command", "")).split())
-        first = (cmd.split() or ["a"])[0].rsplit("/", 1)[-1]
-        chained = any(m in cmd for m in _CHAIN_MARKS)
+    if req.kind == "shell":
+        raw = req.command
+        cmd = " ".join(raw.split())
+        safe_cmd = redact(cmd)
+        first = (safe_cmd.split() or ["terminal"])[0].rsplit("/", 1)[-1]
+        if "[REDACTED]" in first or "=" in first:
+            first = "terminal"
+        chained = any(m in raw for m in _CHAIN_MARKS)
         return (f"run a {first} command in the terminal"
                 + (", with several chained parts" if chained else ""))
-    if tool == "WebFetch":
-        url = str(d.get("url", ""))
-        host = url.split("//", 1)[-1].split("/", 1)[0] or "a site"
+    if req.kind in ("web", "network"):
+        url = req.url
+        host = url.split("//", 1)[-1].split("/", 1)[0].split("@")[-1]
+        host = redact(host) or "a site"
+        if req.kind == "network":
+            return f"connect to {host}"
         return f"read a web page at {host}"
-    name = getattr(ctx, "display_name", None) or tool
-    return f"use the {name} tool"
+    if req.kind == "permissions":
+        return req.description or "grant additional access for this turn"
+    return f"use the {req.display_name or 'requested'} tool"
 
 
 _DETAILS = {"details", "the details", "give me details",
@@ -170,50 +194,54 @@ _DETAILS = {"details", "the details", "give me details",
             "say more", "more", "what exactly", "the exact command"}
 
 
-def _full_detail(tool, tool_input, ctx):
+def _full_detail(req: PermissionRequest):
     """The full literal form, spoken only when the person asks for
     "details". Never lets a long command hide its tail: truncation is
     DISCLOSED and shell chaining is called out (the agent composes
     tool_input itself, so this line must not be steerable into
     understatement)."""
-    d = tool_input or {}
-    if tool == "Bash":
-        cmd = " ".join(str(d.get("command", "")).split())
-        chained = any(m in cmd for m in _CHAIN_MARKS)
+    if req.kind == "shell":
+        raw = req.command
+        cmd = " ".join(raw.split())
+        chained = any(m in raw for m in _CHAIN_MARKS)
+        safe = redact(cmd)
         line = ("a chained command: " if chained else
-                "run a command: ") + cmd[:90]
+                "run a command: ") + safe[:90]
         if len(cmd) > 90:
             line += (f", and {len(cmd) - 90} more characters. "
                      "Check the log before approving")
         return line
-    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-        path = str(d.get("file_path") or d.get("notebook_path")
-                   or "a file").replace("\\", "/")
-        bits = path.rsplit("/", 2)
-        name = "/".join(bits[-2:]) if len(bits) >= 2 else path
-        return f"{'edit' if 'Edit' in tool else 'write'} the file {name}"
-    if tool == "WebFetch":
-        return f"fetch a web page: {str(d.get('url', ''))[:70]}"
-    desc = (getattr(ctx, "description", None) or "").strip()
-    name = getattr(ctx, "display_name", None) or tool
+    if req.kind == "file_change":
+        paths = req.paths or ((req.path,) if req.path else ())
+        exact = ", ".join(redact(path) for path in paths[:16])
+        return (req.detail or
+                f"{req.operation or 'change'} "
+                + (f"these exact files: {exact}" if len(paths) > 1 else
+                   f"the exact file {exact or 'requested'}"))
+    if req.kind in ("web", "network"):
+        host = req.url.split("//", 1)[-1].split("/", 1)[0].split("@")[-1]
+        host = redact(host)
+        return ("connect to " if req.kind == "network" else
+                "fetch a web page at ") + (host or "a site")
+    if req.detail:
+        return req.detail
+    desc = req.description.strip()
+    name = req.display_name or "requested tool"
     return f"use {name}" + (f", {desc[:70]}" if desc else "")
 
 
 def make_permission_gate(mouth):
-    from claude_agent_sdk import (PermissionResultAllow,
-                                  PermissionResultDeny)
-
-    async def gate(tool, tool_input, ctx):
+    async def gate(req: PermissionRequest):
         if _AUTOAPPROVE["on"]:
-            return PermissionResultAllow(behavior="allow")
-        what = _human_what(tool, tool_input, ctx)
-        detail = _full_detail(tool, tool_input, ctx)
+            return PermissionDecision(True)
+        what = _human_what(req)
+        detail = _full_detail(req)
         loop = asyncio.get_running_loop()
         signals.static_stop()
         log(f"[perm]   asking: {what}")
         log(f"[perm]   detail: {detail}")
-        if tool == "Bash":   # the FULL command always reaches the log
-            log(f"[perm]   full command: {str((tool_input or {}).get('command', ''))[:2000]}")
+        if req.kind == "shell":
+            log(f"[perm]   command: {redact(req.command)[:500]}")
         ask = f"Permission check. I want to {what}. Yes, no, or details?"
         if not _PERM["hinted"]:
             # the escape hatch announces itself exactly once, at the
@@ -232,7 +260,7 @@ def make_permission_gate(mouth):
                 _PERM["asked_at"] = time.monotonic()
                 while True:
                     try:
-                        got = await asyncio.wait_for(
+                        got, source = await asyncio.wait_for(
                             asyncio.shield(fut), 1.0)
                         break
                     except asyncio.TimeoutError:
@@ -240,15 +268,17 @@ def make_permission_gate(mouth):
                             fut.cancel()
                             mouth.say("No answer, so I didn't do it.")
                             log("[perm]   timed out, denied")
-                            return PermissionResultDeny(
-                                behavior="deny",
-                                message="No spoken answer within the "
-                                        "timeout; the action was not "
-                                        "approved.",
-                                interrupt=False)
+                            return PermissionDecision(
+                                False, "No deliberate answer within the "
+                                       "timeout; the action was not approved.")
                         # keep the ring honest while we wait
                         if not mouth.speaking:
                             signals.set_state("listening")
+                if not trusted_approval_source(source):
+                    mouth.say("For safety, permission answers need the talk "
+                              "key or the keyboard. I didn't do it.")
+                    answer = "ambient hands-free audio is not an approval"
+                    break
                 if (got != _INTERRUPT_ANSWER
                         and _norm_speech(got) in _DETAILS):
                     # read the full literal form, then ask again with a
@@ -264,23 +294,18 @@ def make_permission_gate(mouth):
             _PERM["fut"] = None
         if answer == _INTERRUPT_ANSWER:
             log("[perm]   turn interrupted, denied silently")
-            return PermissionResultDeny(
-                behavior="deny",
-                message="Interrupted by the user; the turn is being "
-                        "cancelled.",
-                interrupt=False)
+            return PermissionDecision(
+                False, "Interrupted by the user; the turn is being cancelled.")
         approved = _norm_speech(answer) in _YES
         # the model keeps working either way: restore the working state
         signals.set_state("thinking")
         signals.static_start()
         if approved:
             log("[perm]   approved by voice")
-            return PermissionResultAllow(behavior="allow")
+            return PermissionDecision(True)
         log(f"[perm]   denied: {answer!r}")
-        return PermissionResultDeny(
-            behavior="deny",
-            message=f'Denied by voice. The user said: "{answer[:500]}"',
-            interrupt=False)
+        return PermissionDecision(
+            False, f'Denied by voice. The user said: "{redact(answer)[:500]}"')
     return gate
 
 
@@ -315,7 +340,8 @@ CONSOLE_VERBS = {
     "ask":       ("start asking again", "ask before acting",
                   "ask for permission again"),
 }
-_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max",
+            "ultra")
 
 
 def console_match(text):
@@ -378,8 +404,10 @@ def _spoken_usage(sess, ctx_usage):
         # buffer; only OCCUPIED categories belong in the spoken number
         total = sum(int(c.get("tokens") or 0) for c in cats
                     if isinstance(c, dict)
-                    and "free" not in str(c.get("name", "")).lower()
-                    and "buffer" not in str(c.get("name", "")).lower())
+                    and "free" not in str(
+                        c.get("name") or c.get("label") or "").lower()
+                    and "buffer" not in str(
+                        c.get("name") or c.get("label") or "").lower())
         if total:
             parts.append(_fmt_tokens(total)
                          + " sitting in the context window")
@@ -568,7 +596,7 @@ def _typed_reader(q: "queue.Queue[str]"):
                 sys.stdout.flush()
 
 
-async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
+async def speak_reply(brain, mouth: Mouth, text: str):
     """First sentence ships alone (fast start); the rest go in
     2-sentence breaths — fuller chunks get livelier prosody (single
     short sentences come out flat)."""
@@ -625,6 +653,12 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         except Exception:
             pass
         raise
+    except Exception as exc:
+        log("[turn] provider failed: " + redact(str(exc))[:300])
+        signals.static_stop()
+        signals.set_state("idle")
+        mouth.say("That turn hit a provider error. Check this window for "
+                  "the details, then try again.")
 
 
 async def amain():
@@ -638,30 +672,33 @@ async def amain():
             pass
 
     CFG_BOOT_MODE = CFG["permission_mode"]
+    provider = canonical_provider()
     _AUTOAPPROVE["on"] = CFG_BOOT_MODE == "bypassPermissions"
     _MIC["mode"] = "open" if (open_mic
                               or CFG.get("mic_mode") == "open") else "ptt"
     # resume_last_session: reattach to the saved conversation, if any
-    resume_id = None
-    if CFG.get("resume_last_session"):
-        try:
-            from backtalk.brain import SESSION_FILE
-            with open(SESSION_FILE) as f:
-                resume_id = f.read().strip() or None
-        except OSError:
-            resume_id = None
+    resume_id = (read_session_id(provider)
+                 if CFG.get("resume_last_session") else None)
 
     mouth = Mouth()
     ears = Ears()
-    brain = WarmBrain(model=model,
-                      can_use_tool=make_permission_gate(mouth),
-                      resume_id=resume_id)
+    try:
+        brain = create_brain(provider=provider, model=model,
+                             can_use_tool=make_permission_gate(mouth),
+                             resume_id=resume_id)
+    except Exception as e:
+        log(f"[backtalk] provider configuration failed: {e}")
+        mouth.say("The brain configuration isn't safe to start. Check "
+                  "this window for the exact setting to fix.")
+        mouth.wait_done(timeout=30)
+        mouth.shutdown()
+        raise SystemExit(1)
 
     mode = ("hands-free listening (the talk key still works)"
             if _MIC["mode"] == "open"
             else f"push-to-talk ({CFG['ptt_key']})")
     log(f"[backtalk] up — agent={NAME} dir={CFG['agent_dir']} "
-        f"model={brain.model} mic={mode} "
+        f"provider={brain.provider} model={brain.model or 'default'} mic={mode} "
         f"(say 'goodbye {NAME.lower()}' to hang up)")
     mouth.say(CFG["greeting"])
 
@@ -670,7 +707,7 @@ async def amain():
     # the brain's prompt-cache toll both hide behind the spoken line.
     loop.run_in_executor(None, warm_ears)
     # THE BRAIN CONNECT, guarded. This is the one startup step that
-    # needs a signed-in Claude Code, internet, and available usage.
+    # needs a signed-in provider CLI, internet, and available usage.
     # When it fails or hangs, the mouth still works, so SAY SO instead
     # of dying silently with the face stuck on idle (a real field
     # case: the greeting played, then nothing, and on Windows the
@@ -683,17 +720,25 @@ async def amain():
             async for _ in brain.ask_stream(
                     "Warmup ping - reply with the single word: ready"):
                 pass
-        await asyncio.wait_for(_warmup(), 180)
+        if getattr(brain, "should_warmup", True):
+            await asyncio.wait_for(_warmup(), 180)
     except (Exception, asyncio.TimeoutError) as e:
         kind = ("timed out" if isinstance(e, asyncio.TimeoutError)
                 else f"failed: {e!r}"[:220])
         log(f"[backtalk] BRAIN CONNECT {kind}")
+        label = getattr(brain, "provider_label", "agent provider")
         mouth.say("Bad news. The voice and the face are fine, but I "
-                  "couldn't reach my brain, the Claude Code session. "
-                  "Check this window for the error. The usual causes: "
-                  "Claude Code isn't signed in, the internet is down, "
+                  f"couldn't reach my brain, the {label} session. "
+                  "Check this window for the error. The usual causes are "
+                  "that its command line isn't installed or signed in, "
+                  "the internet is down, "
                   "or the plan is out of usage.")
         mouth.wait_done(timeout=30)
+        with contextlib.suppress(Exception):
+            await brain.stop()
+        mouth.shutdown()
+        signals.static_stop()
+        signals.set_state("idle")
         raise SystemExit(1)
     log("[backtalk] brain warm")
     # the hidden warmup ping is plumbing, not conversation
@@ -702,8 +747,11 @@ async def amain():
     # "set effort to X", or written by the person's agent on request)
     boot_effort = str(CFG.get("effort") or "").strip().lower()
     if boot_effort in _EFFORTS:
-        await brain.command(f"/effort {boot_effort}")
-        log(f"[backtalk] effort set to {boot_effort} (from config)")
+        result = await brain.set_effort(boot_effort)
+        if result.ok:
+            log(f"[backtalk] effort set to {boot_effort} (from config)")
+        else:
+            log(f"[backtalk] effort setup failed: {result.message}")
     elif boot_effort:
         log(f"[backtalk] ignoring unknown effort {boot_effort!r} in config")
 
@@ -728,37 +776,39 @@ async def amain():
         _deny_pending()
         await brain.reset_turn()
         say_after = None
+        control = None
         if verb == "clear":
-            resp = await brain.command("/clear")
+            control = await brain.clear_session()
             say_after = "Cleared. Fresh slate."
         elif verb == "compact":
             mouth.say("Compacting. One moment.")
-            resp = await brain.command("/compact")
+            control = await brain.compact_session()
             say_after = "Compacted. Same conversation, smaller footprint."
         elif verb == "deep":
             mouth.say("Switching to the deep model. Heads up, replies "
                       "get slower. Say back to the fast model when "
                       "you're done.")
-            resp = await brain.command(f"/model {CFG['deep_model']}")
+            control = await brain.set_profile("deep")
             say_after = "Deep model online, for this session only."
         elif verb == "fast":
-            resp = await brain.command(f"/model {CFG['model']}")
+            control = await brain.set_profile("fast")
             say_after = "Back on the fast model."
         elif verb.startswith("effort:"):
             lvl = verb.split(":", 1)[1]
-            resp = await brain.command(f"/effort {lvl}")
-            saved = _write_config_key("effort", lvl)
-            say_after = (f"Effort set to {lvl}, and saved as your "
-                         "default." if saved else
-                         f"Effort set to {lvl} for this session. The "
-                         "config file couldn't be written, so it won't "
-                         "stick past a restart.")
+            control = await brain.set_effort(lvl)
+            if control.ok:
+                saved = _write_config_key("effort", lvl)
+                say_after = (f"Effort set to {lvl}, and saved as your "
+                             "default." if saved else
+                             f"Effort set to {lvl} for this session. The "
+                             "config file couldn't be written, so it won't "
+                             "stick past a restart.")
+            else:
+                say_after = "That effort level isn't available here."
         elif verb == "usage":
-            resp = ""
             mouth.say(_spoken_usage(brain.session,
                                     await brain.context_usage()))
         elif verb == "micopen":
-            resp = ""
             if _MIC["mode"] == "open":
                 mouth.say("Already in hands-free listening.")
             else:
@@ -772,7 +822,6 @@ async def amain():
                           "holding it always gets you heard. Say push "
                           "to talk mode to bring the button back.")
         elif verb == "micptt":
-            resp = ""
             if _MIC["mode"] == "ptt":
                 mouth.say("Already on push to talk.")
             else:
@@ -784,14 +833,21 @@ async def amain():
                 mouth.say(f"Push to talk. Hold the {key} key and "
                           "talk; the mic stays closed otherwise.")
         elif verb == "noask":
-            resp = ""
             _CONFIRM["verb"] = "noask"
             _CONFIRM["at"] = time.monotonic()
             mouth.say("Auto-approve means I act without asking "
                       "permission, and it becomes your saved default. "
                       "Say confirm to switch.")
         elif verb == "noask:confirmed":
-            resp = ""
+            if brain.provider == "codex":
+                try:
+                    await brain.set_permission_mode("bypassPermissions")
+                except Exception as e:
+                    log(f"[console] live auto-approve FAILED: {e}")
+                    mouth.say("I couldn't switch permissions safely. "
+                              "Nothing changed; check the log.")
+                    signals.set_state("idle")
+                    return
             saved = _write_config_key("permission_mode",
                                       "bypassPermissions")
             _AUTOAPPROVE["on"] = True
@@ -805,11 +861,11 @@ async def amain():
                       + "Say start asking again any time to flip it "
                         "back.")
         elif verb == "ask":
-            resp = ""
             saved = _write_config_key("permission_mode", "ask")
             _AUTOAPPROVE["on"] = False
             flipped = True
-            if CFG_BOOT_MODE == "bypassPermissions":
+            if (brain.provider == "codex"
+                    or CFG_BOOT_MODE == "bypassPermissions"):
                 # a bypass-booted session never consults the gate, so
                 # the SDK itself must flip (the safe direction is
                 # allowed live). If that fails, saying "done" would be
@@ -833,19 +889,17 @@ async def amain():
                           "session couldn't switch over. Restart the "
                           "voice line to get asking back.")
         else:
-            resp = ""
+            control = None
         if say_after:
-            # the CLI answers slash commands with its own text
-            # (confirmations, API errors); an error outranks our line
-            low = (resp or "").lower()
-            if resp and ("error" in low or "invalid" in low):
-                mouth.say(resp[:160])
-                log(f"[console] {verb} answered: {resp[:120]}")
+            if control is not None and not control.ok:
+                log(f"[console] {verb} failed: {control.message[:300]}")
+                mouth.say("That session command failed. Check the log.")
             else:
                 mouth.say(say_after)
         signals.set_state("idle")
 
-    async def handle(text: str, spoke_from: float | None = None) -> bool:
+    async def handle(text: str, spoke_from: float | None = None,
+                     source: str = "typed") -> bool:
         """Process one utterance; returns False on quit. spoke_from is
         when the utterance STARTED (the PTT press), so an answer can be
         told apart from speech that began before the ask even existed."""
@@ -864,10 +918,10 @@ async def amain():
                              or spoke_from >= _PERM["asked_at"])
             if _norm_speech(text) in {_norm_speech(q)
                                       for q in QUIT_PHRASES}:
-                _PERM["fut"].set_result("no")
+                _PERM["fut"].set_result(("no", source))
                 # falls through to the quit body below
             elif started_after:
-                _PERM["fut"].set_result(text)
+                _PERM["fut"].set_result((text, source))
                 return True
             else:
                 _deny_pending()
@@ -875,11 +929,18 @@ async def amain():
         # after that it expires and speech flows normally again.
         verb = None
         if _CONFIRM["verb"]:
-            pend, _CONFIRM["verb"] = _CONFIRM["verb"], None
+            pend = _CONFIRM["verb"]
             expired = time.monotonic() - _CONFIRM["at"] > 120
-            if not expired and _norm_speech(text) in (
+            confirming = _norm_speech(text) in (
                     "confirm", "confirmed", "yes confirm",
-                    "yes confirmed"):
+                    "yes confirmed")
+            if (not expired and confirming
+                    and not trusted_approval_source(source)):
+                mouth.say("For safety, confirm that with the talk key or "
+                          "the keyboard.")
+                return True
+            _CONFIRM["verb"] = None
+            if not expired and confirming:
                 verb = pend + ":confirmed"
             elif not expired and not any(q in text.lower()
                                          for q in QUIT_PHRASES):
@@ -969,7 +1030,7 @@ async def amain():
                 waiters, return_when=asyncio.FIRST_COMPLETED)
             if typed_fut in done:
                 text = typed_fut.result(); typed_fut = None
-                if text and not await handle(text):
+                if text and not await handle(text, source="typed"):
                     return
                 continue
             if mic_fut is not None and mic_fut in done:
@@ -991,7 +1052,7 @@ async def amain():
                 mic_fut = None
                 if g != _MIC["gen"]:
                     continue             # captured before a switch
-                if text and not await handle(text):
+                if text and not await handle(text, source="open"):
                     return
                 continue
             if press_fut in done:
@@ -1025,7 +1086,7 @@ async def amain():
                     log("[ptt] (tap or empty — ignored)")
                     signals.set_state("idle")
                     continue
-                if not await handle(text, spoke_from=press_t):
+                if not await handle(text, spoke_from=press_t, source="ptt"):
                     return
     except KeyboardInterrupt:
         pass
